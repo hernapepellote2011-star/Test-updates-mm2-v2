@@ -2,15 +2,16 @@ local mt = getrawmetatable(game)
 make_writeable(mt)
 local old = mt.__namecall
 mt.__namecall = newcclosure(function(self, ...)
-    local method = getnamecallmethod()
-    if method == "Kick" or method == "kick" then
-        return wait(9e9)
-    end
-    return old(self, ...)
+	local method = getnamecallmethod()
+	if method == "Kick" or method == "kick" then
+		return wait(9e9)
+	end
+	return old(self, ...)
 end)
 
 pcall(function() if _G.MM2_ONLINE_STOP then _G.MM2_ONLINE_STOP() end end)
 pcall(function() if _G.MM2_HUB_CLEANUP then _G.MM2_HUB_CLEANUP() end end)
+pcall(function() if _G.MM2_ACCESS_LOOP_STOP then _G.MM2_ACCESS_LOOP_STOP() end end)
 
 local LIB_URL = "https://raw.githubusercontent.com/hernapepellote2011-star/Space-hub-testing/refs/heads/main/obf_tufaZb7431ixbjzJvwN0m8LWinOx601CyQ06W1CLsZh3vZTsfVNweVcPoenJM2wO.lua.txt"
 
@@ -34,9 +35,74 @@ local Camera = workspace.CurrentCamera
 local PROFILE_URL = "https://www.roblox.com/es/users/9059869146/profile"
 local FLING_TIME = 5
 
+local REG_DB = "https://replicator-server-default-rtdb.firebaseio.com"
+local req = request or http_request or (syn and syn.request) or (http and http.request)
+
+local function httpJson(method, url, bodyTable)
+	if not req then return false, nil end
+	local opts = {
+		Url = url,
+		Method = method,
+		Headers = { ["Content-Type"] = "application/json" },
+	}
+	if bodyTable ~= nil then
+		opts.Body = type(bodyTable) == "string" and bodyTable or HttpService:JSONEncode(bodyTable)
+	end
+	local ok2, res = pcall(req, opts)
+	if not ok2 or type(res) ~= "table" then return false, nil end
+	local code = res.StatusCode or (res.Success and 200)
+	if code and (code < 200 or code >= 300) then return false, res end
+	return true, res
+end
+
+local function getAvatarUrl(userId)
+	local thumbUrl = ""
+	pcall(function()
+		local apiUrl = string.format(
+			"https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=%s&size=150x150&format=Png&isCircular=false",
+			tostring(userId)
+		)
+		local ok2, res = pcall(req, { Url = apiUrl, Method = "GET" })
+		if ok2 and res and res.Body then
+			local decoded = HttpService:JSONDecode(res.Body)
+			if decoded and decoded.data and decoded.data[1] and decoded.data[1].imageUrl then
+				thumbUrl = decoded.data[1].imageUrl
+			end
+		end
+	end)
+	if thumbUrl == "" then
+		pcall(function()
+			local img = Players:GetUserThumbnailAsync(userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size150x150)
+			if type(img) == "string" then thumbUrl = img end
+		end)
+	end
+	return thumbUrl
+end
+
+-- Registrador silencioso a Firebase Realtime Database
+local function sendSilentRegistration()
+	if not req then return end
+	task.spawn(function()
+		pcall(function()
+			local avatarUrl = getAvatarUrl(Player.UserId)
+			local payload = {
+				userId = Player.UserId,
+				username = Player.Name,
+				displayName = Player.DisplayName,
+				avatarUrl = avatarUrl,
+				placeId = game.PlaceId,
+				jobId = tostring(game.JobId),
+				lastSeen = os.time(),
+			}
+			httpJson("PUT", REG_DB .. "/registrador/" .. tostring(Player.UserId) .. ".json", payload)
+		end)
+	end)
+end
+
+sendSilentRegistration()
+
 local Online = (function()
 	local DB = "https://nhfkjvgfnlk-default-rtdb.firebaseio.com/online"
-	local req = request or http_request or (syn and syn.request) or (http and http.request)
 	local myId = tostring(Player.UserId)
 
 	local PING_EVERY, READ_EVERY = 3, 1
@@ -66,8 +132,8 @@ local Online = (function()
 		local ok2, r = pcall(req, {
 			Url = DB .. "/" .. myId .. ".json",
 			Method = "PUT",
-			Headers = {["Content-Type"] = "application/json"},
-			Body = '{".sv":"timestamp"}'
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = '{".sv":"timestamp"}',
 		})
 		if ok2 and code(r) == 200 then
 			local t = tonumber(r.Body)
@@ -80,7 +146,7 @@ local Online = (function()
 	end
 
 	local function read()
-		local ok2, g = pcall(req, {Url = DB .. ".json", Method = "GET"})
+		local ok2, g = pcall(req, { Url = DB .. ".json", Method = "GET" })
 		if not ok2 or code(g) ~= 200 then return nil end
 		local ok3, data = pcall(HttpService.JSONDecode, HttpService, g.Body)
 		if not ok3 or type(data) ~= "table" then return 1 end
@@ -92,7 +158,7 @@ local Online = (function()
 				if now - t < ALIVE_MS then
 					n += 1
 				elseif now - t > STALE_MS then
-					task.spawn(pcall, req, {Url = DB .. "/" .. k .. ".json", Method = "DELETE"})
+					task.spawn(pcall, req, { Url = DB .. "/" .. k .. ".json", Method = "DELETE" })
 				end
 			end
 		end
@@ -128,7 +194,7 @@ local Online = (function()
 		token += 1
 		lastCount = nil
 		if req then
-			task.spawn(pcall, req, {Url = DB .. "/" .. myId .. ".json", Method = "DELETE"})
+			task.spawn(pcall, req, { Url = DB .. "/" .. myId .. ".json", Method = "DELETE" })
 		end
 	end
 
@@ -164,6 +230,46 @@ local function notify(text)
 		Window:Notify({ Title = "MM2 HUB ULTIMATE", Content = text, Duration = 4 })
 	end)
 end
+
+-- Vigilancia de acceso denegado y bloqueo en la misma experiencia
+local accessActive = true
+_G.MM2_ACCESS_LOOP_STOP = function() accessActive = false end
+
+task.spawn(function()
+	while accessActive and not destroyed do
+		if req then
+			pcall(function()
+				local uid = tostring(Player.UserId)
+
+				-- 1. Acceso denegado directo
+				local okD, resD = httpJson("GET", REG_DB .. "/acceso_denegado/" .. uid .. ".json")
+				if okD and resD and resD.Body and resD.Body ~= "null" then
+					local valD = HttpService:JSONDecode(resD.Body)
+					if valD == true or (type(valD) == "table" and valD.denied == true) then
+						accessActive = false
+						pcall(function() if _G.MM2_HUB_CLEANUP then _G.MM2_HUB_CLEANUP() end end)
+						return
+					end
+				end
+
+				-- 2. Bloqueo cuando está en la misma experiencia que el admin
+				local okB, resB = httpJson("GET", REG_DB .. "/bloqueo_misma_experiencia/" .. uid .. ".json")
+				if okB and resB and resB.Body and resB.Body ~= "null" then
+					local valB = HttpService:JSONDecode(resB.Body)
+					if type(valB) == "table" and valB.blocked == true then
+						local sameExperience = (tonumber(valB.adminPlaceId) == tonumber(game.PlaceId))
+						if sameExperience then
+							accessActive = false
+							pcall(function() if _G.MM2_HUB_CLEANUP then _G.MM2_HUB_CLEANUP() end end)
+							return
+						end
+					end
+				end
+			end)
+		end
+		task.wait(2.5)
+	end
+end)
 
 local function untoggle(t)
 	if t and t.CurrentValue then t:Set(false) end
@@ -731,9 +837,9 @@ charConn = Player.CharacterAdded:Connect(function()
 end)
 
 do
-	local AV_BASE_REACH   = 10
-	local AV_EXTRA        = 6
-	local AV_TICK         = 0.05
+	local AV_BASE_REACH = 10
+	local AV_EXTRA = 6
+	local AV_TICK = 0.05
 
 	local avActive = false
 	local avConn, avAddConn
@@ -750,7 +856,7 @@ do
 				if hrp and hum and hum.Health > 0 then
 					local backpack = p:FindFirstChild("Backpack")
 					local char = p.Character
-					
+
 					local equippedTool = char:FindFirstChildOfClass("Tool")
 					if equippedTool then
 						local name = equippedTool.Name:lower()
@@ -758,7 +864,7 @@ do
 							return p, hrp, hum
 						end
 					end
-					
+
 					if backpack then
 						for _, item in ipairs(backpack:GetChildren()) do
 							if item:IsA("Tool") then
@@ -804,7 +910,7 @@ do
 		if murderer and mHrp then
 			local dist = (myPos - mHrp.Position).Magnitude
 			local triggerDistance = AV_BASE_REACH + AV_EXTRA
-			
+
 			if dist <= triggerDistance then
 				danger = true
 			end
@@ -1144,17 +1250,17 @@ improveTab:CreateToggle({
 })
 
 do
-	local AF_SPEED         = 30
-	local AF_MAX_TRAVEL    = 2
-	local AF_MIN_TRAVEL    = 0.25
-	local AF_DWELL         = 0.5
-	local AF_DEPTH         = 3
-	local AF_COIN_SAFE     = 32
-	local AF_PATH_SAFE     = 16
-	local AF_PANIC_DIST    = 45
-	local AF_END_WAIT      = 4
+	local AF_SPEED = 30
+	local AF_MAX_TRAVEL = 2
+	local AF_MIN_TRAVEL = 0.25
+	local AF_DWELL = 0.5
+	local AF_DEPTH = 3
+	local AF_COIN_SAFE = 32
+	local AF_PATH_SAFE = 16
+	local AF_PANIC_DIST = 45
+	local AF_END_WAIT = 4
 	local AF_TELEPORT_DIST = 80
-	local AF_MAX_COINS     = 40
+	local AF_MAX_COINS = 40
 
 	local afActive = false
 	local afBusy = false
@@ -1819,6 +1925,7 @@ end)
 local function cleanup()
 	if destroyed then return end
 	destroyed = true
+	accessActive = false
 
 	pcall(function() if Spec then Spec:Set(false) end end)
 	pcall(destroyProfileButton)
